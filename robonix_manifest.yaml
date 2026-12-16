@@ -1,0 +1,89 @@
+manifestVersion: 1
+name: robot-ltg1000-b6
+
+# ── 目录元数据 ─────────────────────────────────────────────────────────────
+catalog:
+  name: robonix.robot.hdu.ltg1000_b6
+  version: 0.1.0
+  description: >-
+    六轴工业机械臂（LTG1000-B-6）部署：控制柜（HDU / CASS）经原语 hdu_cass_plc
+    提供位姿/状态读取、上电、下电、MCS/ACS 运动与回零。
+  license: Apache-2.0
+  tags:
+    - robot
+    - deploy
+    - hdu
+    - ltg1000_b6
+    - arm
+    - 6-axis
+    - plc
+  maintainers:
+    - MuoTT <muott0927@gmail.com>
+    - shadosider <1439107161@qq.com>
+    - dongfeng114 <475602519@qq.com>
+
+# ── 全栈共享环境 ───────────────────────────────────────────────────────────
+# 这台机器没有 ROS 2 图：上层通过 gRPC 调原语，原语在进程内用 TCP 直连 PLC。
+# 不设 ROS_DOMAIN_ID / RMW_IMPLEMENTATION —— 留空的 env 比写错的 env 安全。
+env:
+  LOG: "INFO"
+
+# ── 系统组件 ───────────────────────────────────────────────────────────────
+system:
+  atlas:
+    listen: 127.0.0.1:50051
+    log: info
+  soma:
+    listen: 127.0.0.1:50091
+    robot_yaml: soma.yaml
+  vitals:
+    listen: 127.0.0.1:50093
+    log: info
+  executor:
+    listen: 127.0.0.1:50061
+    log: info
+  pilot:
+    listen: 127.0.0.1:50071
+    log: info
+    vlm:
+      upstream: ${VLM_BASE_URL}
+      api_key: ${VLM_API_KEY}
+      model: ${VLM_MODEL}
+      api_format: openai
+  liaison:  { listen: 0.0.0.0:50081, log: info }
+
+
+primitive:
+  - name: hdu_cass_plc
+    url: https://github.com/syswonder/primitive-hdu-cass-plc
+    branch: main
+    # 传输：get_state / move / home 挂 gRPC + MCP；power_on / power_off 仅 MCP。
+    # 构建必须用 `rbnx codegen --mcp`（包内 scripts/build.sh 已带），否则
+    # hdu_cass_plc_mcp 不存在，进程在 import 期就失败。
+    config:
+      # ── 语义 ──────────────────────────────────────────────────────────
+      # 顺序 = PLC 的轴序，不要按机械结构直觉重排。
+      dof: 6      
+      # PLC 是否真的能读回 MCS（需要正解 FK）。不确定就先留 true，
+      # 真机上失败会明确回 plc_status=2，再改 false。
+      supports_mcs: true
+      # 拒绝全零目标：agent 构造的空请求天然全零，放行等于让臂冲回零位。
+      reject_zero_target: true
+      # 关栈（Ctrl-C / rbnx shutdown）时先给连过的目标发 POWER_OFF，再关会话。
+      # 不是急停、不中止在途运动；失能瞬间垂直轴可能下沉。设为 false 时停栈
+      # 不动伺服（现场若要求「停栈不改变使能状态」才这么写）。
+      shutdown_power_off: true
+      # 工位配置（相对部署仓库根）：`tcp` 小节是 PLC 的默认 IP / 端口，
+      # `workspace` 小节是笛卡尔工作空间。PLC 只判「关节可达」，不判「会不会撞到
+      # 工位」；盒子由知道现场布置的这一层定，越界在发帧前拒（transport_error=12）。
+      # 只判 MCS 目标：本层不做运动学换算，ACS 目标原样下发由 PLC 判关节限位。
+      # 读不到 / 读不懂就启动失败，不会退化成「不限位、地址为空」。
+      # **改完要重启栈**：INIT 时读一次，不是每条命令都看文件。
+      workcell_file: "config/workcell.yaml"
+
+      move_speed_mm_s: 200.0
+      move_speed_deg_s: 90.0
+      home_timeout_s: 120.0
+      # 与固件 ARM1_tsWaitMov = 120000 周期一致。
+      unknown_move_timeout_s: 120.0
+

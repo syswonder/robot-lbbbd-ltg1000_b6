@@ -1,0 +1,408 @@
+<?xml version="1.0"?>
+<!--
+  ╔══════════════════════════════════════════════════════════════════════╗
+  ║  ⚠⚠  这是占位模型，不是实测 URDF。不要用于碰撞、TF 或抓取规划。  ⚠⚠  ║
+  ╚══════════════════════════════════════════════════════════════════════╝
+
+  本机（LTG1000-B）目前**没有厂家 CAD 导出的 URDF**。本文件的 link/joint
+  链、DH 参数、质量与惯量，是由 PLC 侧常量与现场若干探测点反推出来的，
+  不是标定结果。它只保证两件事：
+    1. Soma 能读到这个文件（store.rs 无条件读取 urdf.path，缺文件就起不来）；
+    2. RViz 里能看到一条大致合理的六轴链。
+
+  运行时的运动路径**完全不读这个文件**：get_state / move 走 ACS 与 MCS，
+  正解、逆解都在 PLC 里做。所以「这个 URDF 不准」不会影响原语的正确性，
+  只会让任何基于它的几何判断出错。
+
+  拿到真实 URDF 后：
+    * 替换本文件，并同步 soma.yaml 的 urdf.path；
+    * 重新核对 soma.yaml 里的 components[].urdf_link / urdf_joint ——
+      Soma 不做交叉校验，链接名写错只会在之后查 TF 时表现为「帧不存在」。
+
+  ──────────────────────────────────────────────────────────────────────
+  以下是重建过程的记录，保留作为「数值从哪来」的说明（改动前请读）。
+
+  六轴机械臂 URDF —— 与 PLC 运动学链严格等价（2026-12-11 重建）。
+
+  ════════════════════════════════════════════════════════════════════════
+  ★ 这一版是「以 PLC 为准」重建的。上一版的 a 数组整体错位一格，
+    导致 FK 与 PLC 的 MCS 差 200 mm 且随姿态旋转。错位如下：
+
+        PLC/PUMA 的 a1=90 是「J1 轴线 → J2 轴线」的水平偏置，
+        在标准 DH 里它是 a_1，不是 a_2。
+        旧版写成 a=[0, 90, 518, 0, 0, 0]，把 90 推到 a_2、518 推到 a_3，
+        整条链往后错一位，于是 a1 丢失、多出一个假的 a_3。
+
+    这个错误在旧版里无法被发现，因为 tools/check_urdf_fk.py 的两条路径
+    （解析 XML / 直接算 DH）**共用同一份 DH 常量**——它们互相印证，
+    但一起错。所以本版起该校验增加第三项：与现场实测的 MCS 比。
+
+  ════════════════════════════════════════════════════════════════════════
+  ── 为什么拆成两个 joint ────────────────────────────────────────────────
+  标准 DH 的单节变换是：
+
+      T_i = Rz(θ_i) · Tz(d_i) · Tx(a_i) · Rx(α_i)          ← 旋转在最左
+
+  URDF 的单个 joint 只有「固定 origin + 绕 axis 转」：
+
+      T   = Trans(origin.xyz) · R(origin.rpy) · Rot(axis, q)
+
+  两者在 a ≠ 0 时不可能相等：DH 的 Tx(a) 排在 Rz(θ) 之后，那 518 mm 会跟着
+  关节一起转；URDF 的 origin 平移固定不动。所以每节拆成两段：
+
+      J{i}      revolute, origin = 恒等, axis = (0,0,1)          ← 先转
+      J{i}_off  fixed,    origin = (a_i, 0, d_i) + rpy(α_i,0,0)  ← 再平移+拧转
+
+  串起来正好是 Rz(θ) · [Tz(d) Tx(a) Rx(α)] = T_i。
+
+  ── DH 参数（PLC 侧 PUMA_A6）────────────────────────────────────────────
+      a      = [90, 518, 0, 0, 0, 0]        mm
+      d      = [0, 0, 0, 545, 0, 0]         mm
+      TCP    = 109                          mm   (Dh_h 第 7 值，法兰→工具点)
+      alpha  = [-90, 0, -90, -90, +90, 0]   度
+      Axis_dir  = [1, 1, 1, 1, -1, -1]
+      Zero_array= [0, 0, 0, 0, 0, 0]        度（PLC 读数即物理角）
+
+  ── alpha 与符号是怎么定下来的（不是猜的）───────────────────────────────
+  用五组 (ACS, MCS) 实测反解，并对候选做三条硬约束：
+
+    1. 位置残差 —— 五组合计 0.01 mm（check_urdf_fk.py 第 [5] 项）
+    2. r33 公式 —— 与 PLC 源码核对过的
+         r33 = cos(s4)·sin(s5)·sin(s2+s3) − cos(s5)·cos(s2+s3)
+    3. J6 转动不得移动尖端 —— 法兰自转的物理定义
+
+  第 3 条是唯一判据：满足前两条的 alpha 有 8 组，其中 7 组在 J6 转 30° 时
+  尖端会跑 56.4 mm。只有 [-90, 0, -90, -90, +90, 0] 恒为 0。
+
+  三条实测基准（前两条来自 2026-12-06 现场验收，第三条起为 12-11 复测）：
+      J=(0,-90,0,0,0,0)      → (744, 0, 518)   大臂竖直、小臂前伸
+      J=(0,-90,0,0,90,0)     → (635, 0, 409)   工具竖直朝下
+      J=(90,-90,0,0,90,0)    → (0, 635, 409)   与上一条同形，绕 J1 转 90°
+
+  ── 关节值 q 与 PLC 的 ACS 读数 ────────────────────────────────────────
+  本模型的 q_i 就是 DH 的 θ_i：
+
+      q_i [rad] = radians( Axis_dir_i · (ACS_i − Zero_i) )
+
+  Zero 全 0，所以 q_i = ±ACS_i（J5、J6 取负）。primitive 只透传 ACS、
+  不做这层换算，拿 FK 比对 get_state(MCS) 时要自己套上式。
+
+  ── 待确认项 ───────────────────────────────────────────────────────────
+  1. d1 = 0：base_link 原点取在 J1 轴线与 J2 轴线的交点高度。这是 PLC 自己的
+     坐标定义（实测 z=409 已包含该假设），不是「忘了填基座高度」。
+     若将来把 base_link 改到安装面，应整体平移 d1，不要动单节。
+  2. 质量/惯量是占位值，只影响动力学，不影响 TF 与 FK。
+  3. 基座安装位姿不在本文件：三台臂共机架，那是 world→base_link 的 fixed joint。
+-->
+<robot name="ltg1000_b_6">
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       基座：原点 = DH frame 0 = J1 轴线与 J2 轴线的交点。d1 = 0，
+       所以立柱画在原点下方。
+       ══════════════════════════════════════════════════════════════════════ -->
+  <link name="base_link">
+    <inertial>
+      <origin xyz="0 0 -0.075" rpy="0 0 0"/>
+      <mass value="25.0"/>
+      <inertia ixx="0.1586" ixy="0" ixz="0" iyy="0.1586" iyz="0" izz="0.1800"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 -0.075" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.120" length="0.150"/></geometry>
+      <material name="base_gray"><color rgba="0.42 0.44 0.47 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 -0.075" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.120" length="0.150"/></geometry>
+    </collision>
+  </link>
+
+  <!-- ── J1：腰部回转。绕 z0 转 θ1。 ──────────────────────────────────── -->
+  <joint name="J1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link1_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- 软限位 = PLC 的 Limit_array[0] = [-60, 120] 度。
+         权威副本在 PLC，这里只给 RViz 和上层预检用，不参与拦截。 -->
+    <limit lower="-1.0471976" upper="2.0943951" effort="300.0" velocity="1.5708"/>
+    <dynamics damping="1.0" friction="0.5"/>
+  </joint>
+
+  <link name="link1_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- α1 = -90°：把整条臂的基准翻成「z1 水平」，J2 才绕水平轴俯仰。
+       a1 = 90 mm 的肩部偏置写在这里——它与 θ1 一起转，所以放在 revolute 之后。 -->
+  <joint name="J1_off" type="fixed">
+    <parent link="link1_rot"/>
+    <child link="link1"/>
+    <origin xyz="0.090 0 0" rpy="-1.5707963268 0 0"/>
+  </joint>
+
+  <!-- link1 的原点已在 J2 轴线上，所以它同时承载两段外形：
+       身后的 90 mm 肩部偏置、身前的 518 mm 大臂。 -->
+  <link name="link1">
+    <inertial>
+      <origin xyz="0.259 0 0" rpy="0 0 0"/>
+      <mass value="6.0"/>
+      <inertia ixx="0.0048" ixy="0" ixz="0" iyy="0.1340" iyz="0" izz="0.1340"/>
+    </inertial>
+    <!-- 肩部偏置：从 J1 轴到 J2 轴，沿 -x 回退 90 mm。 -->
+    <visual>
+      <origin xyz="-0.045 0 0" rpy="0 1.5707963268 0"/>
+      <geometry><cylinder radius="0.085" length="0.090"/></geometry>
+      <material name="shoulder_blue"><color rgba="0.20 0.42 0.68 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="-0.045 0 0" rpy="0 1.5707963268 0"/>
+      <geometry><cylinder radius="0.085" length="0.090"/></geometry>
+    </collision>
+    <!-- 大臂：从 J2 沿 x1 到 J3，长 a2 = 518 mm。 -->
+    <visual>
+      <origin xyz="0.259 0 0" rpy="0 1.5707963268 0"/>
+      <geometry><cylinder radius="0.062" length="0.518"/></geometry>
+      <material name="upper_arm_gray"><color rgba="0.62 0.64 0.67 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0.259 0 0" rpy="0 1.5707963268 0"/>
+      <geometry><cylinder radius="0.062" length="0.518"/></geometry>
+    </collision>
+  </link>
+
+  <!-- ── J2：肩关节，绕 z1 俯仰。α2 = 0，J3 轴与 J2 轴平行。 ───────────── -->
+  <joint name="J2" type="revolute">
+    <parent link="link1"/>
+    <child link="link2_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- Limit_array[1] = [-150, -30] 度 -->
+    <limit lower="-2.6179939" upper="-0.5235988" effort="300.0" velocity="1.5708"/>
+    <dynamics damping="1.2" friction="0.6"/>
+  </joint>
+
+  <link name="link2_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- 大臂 518 mm = a2。这一节只有平移，没有拧转。 -->
+  <joint name="J2_off" type="fixed">
+    <parent link="link2_rot"/>
+    <child link="link2"/>
+    <origin xyz="0.518 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <!-- link2 的原点已在肘部，只剩关节壳。 -->
+  <link name="link2">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.5"/>
+      <inertia ixx="0.0012" ixy="0" ixz="0" iyy="0.0012" iyz="0" izz="0.0009"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.058" length="0.100"/></geometry>
+      <material name="upper_arm_gray"><color rgba="0.62 0.64 0.67 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.058" length="0.100"/></geometry>
+    </collision>
+  </link>
+
+  <!-- ── J3：肘关节，轴平行 J2。 ───────────────────────────────────────── -->
+  <joint name="J3" type="revolute">
+    <parent link="link2"/>
+    <child link="link3_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- Limit_array[2] = [-50, 60] 度 -->
+    <limit lower="-0.8726646" upper="1.0471976" effort="200.0" velocity="1.5708"/>
+    <dynamics damping="0.9" friction="0.4"/>
+  </joint>
+
+  <link name="link3_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- α3 = -90°：把 z3 掰到沿小臂方向，J4 才绕小臂自转。a3 = 0，只有拧转。 -->
+  <joint name="J3_off" type="fixed">
+    <parent link="link3_rot"/>
+    <child link="link3"/>
+    <origin xyz="0 0 0" rpy="-1.5707963268 0 0"/>
+  </joint>
+
+  <link name="link3">
+    <inertial>
+      <origin xyz="0 0 0.2725" rpy="0 0 0"/>
+      <mass value="4.0"/>
+      <inertia ixx="0.0990" ixy="0" ixz="0" iyy="0.0990" iyz="0" izz="0.0032"/>
+    </inertial>
+    <!-- 小臂：从肘沿 z3 到腕心，长 d4 = 545 mm。 -->
+    <visual>
+      <origin xyz="0 0 0.2725" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.048" length="0.545"/></geometry>
+      <material name="fore_arm_gray"><color rgba="0.70 0.71 0.74 1.0"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.2725" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.048" length="0.545"/></geometry>
+    </collision>
+  </link>
+
+  <!-- ── 球形腕：J4 / J5 / J6。a4 = a5 = a6 = 0、d5 = d6 = 0，
+       三轴交于腕心。link4/5/6 都是零长度坐标系，
+       RViz 里看不见属正常——FK 靠变换，不靠外形。 ────────────────────── -->
+  <joint name="J4" type="revolute">
+    <parent link="link3"/>
+    <child link="link4_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- Limit_array[3] = [-150, 120] 度 -->
+    <limit lower="-2.6179939" upper="2.0943951" effort="50.0" velocity="3.1416"/>
+    <dynamics damping="0.4" friction="0.2"/>
+  </joint>
+
+  <link name="link4_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- 小臂 545 mm = d4：沿 z3（即沿小臂自身的轴）平移。因为平移方向与 J4
+       的转轴重合，放在 revolute 之后与之前等价——这正是标准 DH 成立的原因。 -->
+  <joint name="J4_off" type="fixed">
+    <parent link="link4_rot"/>
+    <child link="link4"/>
+    <origin xyz="0 0 0.545" rpy="-1.5707963268 0 0"/>
+  </joint>
+
+  <link name="link4">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.2"/>
+      <inertia ixx="0.0008" ixy="0" ixz="0" iyy="0.0008" iyz="0" izz="0.0004"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.040"/></geometry>
+      <material name="wrist_dark"><color rgba="0.30 0.31 0.33 1.0"/></material>
+    </visual>
+  </link>
+
+  <joint name="J5" type="revolute">
+    <parent link="link4"/>
+    <child link="link5_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- Limit_array[4] = [-130, 140] 度 -->
+    <limit lower="-2.2689280" upper="2.4434610" effort="50.0" velocity="3.1416"/>
+    <dynamics damping="0.3" friction="0.15"/>
+  </joint>
+
+  <link name="link5_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- α5 = +90°：把 J6 的轴掰成与 J4 平行、与 J5 垂直。 -->
+  <joint name="J5_off" type="fixed">
+    <parent link="link5_rot"/>
+    <child link="link5"/>
+    <origin xyz="0 0 0" rpy="1.5707963268 0 0"/>
+  </joint>
+
+  <link name="link5">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.8"/>
+      <inertia ixx="0.0004" ixy="0" ixz="0" iyy="0.0004" iyz="0" izz="0.0002"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.032"/></geometry>
+      <material name="wrist_dark"><color rgba="0.30 0.31 0.33 1.0"/></material>
+    </visual>
+  </link>
+
+  <joint name="J6" type="revolute">
+    <parent link="link5"/>
+    <child link="link6_rot"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <!-- Limit_array[5] = [-360, 360] 度；URDF 的 revolute 必须有界，取一圈。 -->
+    <limit lower="-6.2831853" upper="6.2831853" effort="30.0" velocity="3.1416"/>
+    <dynamics damping="0.2" friction="0.1"/>
+  </joint>
+
+  <link name="link6_rot">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.01"/>
+      <inertia ixx="1e-6" ixy="0" ixz="0" iyy="1e-6" iyz="0" izz="1e-6"/>
+    </inertial>
+  </link>
+
+  <!-- α6 = 0：J6 与法兰同轴。 -->
+  <joint name="J6_off" type="fixed">
+    <parent link="link6_rot"/>
+    <child link="link6"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="link6">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.3"/>
+      <inertia ixx="0.0001" ixy="0" ixz="0" iyy="0.0001" iyz="0" izz="0.0001"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="0.038" length="0.012"/></geometry>
+      <material name="flange_steel"><color rgba="0.55 0.57 0.60 1.0"/></material>
+    </visual>
+  </link>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       tool0 —— 真正的 TCP。Dh_h 第 7 值 109 mm 是「法兰 -> 工具点」，已现场确认。
+       漏掉这一段，FK 会比 PLC 的 get_state(MCS) 整体短 109 mm，
+       而那个偏差长得像标定误差，极难查。
+       ══════════════════════════════════════════════════════════════════════ -->
+  <joint name="tool0_joint" type="fixed">
+    <parent link="link6"/>
+    <child link="tool0"/>
+    <origin xyz="0 0 0.109" rpy="0 0 0"/>
+  </joint>
+
+  <link name="tool0">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="0.10"/>
+      <inertia ixx="1e-5" ixy="0" ixz="0" iyy="1e-5" iyz="0" izz="1e-5"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><sphere radius="0.006"/></geometry>
+      <material name="tcp_red"><color rgba="0.80 0.20 0.20 1.0"/></material>
+    </visual>
+  </link>
+
+</robot>

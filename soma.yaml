@@ -1,0 +1,100 @@
+# 固定底座 LTG1000-B 六轴机械臂的本体描述；机械臂由 HDU / CASS 控制柜（CODESYS）
+# 通过 AA55 TCP 协议驱动。
+#
+# ── 关于 urdf ───────────────────────────────────────────────────────────────
+# 这台机器**还没有实测 URDF**。urdf/ltg1000_b_6.urdf 是占位模型：它的
+# link/joint 链、DH 参数、质量和关节限位是从 PLC 侧常量和少量试探点重建的，
+# 不是来自厂商 CAD 或标定。它只够让 Soma 启动、让 RViz 里显示点东西，仅此而已。
+#
+# Soma 要求 `urdf.path` 指向一个可读文件（store.rs 无条件读取它），所以在
+# 栈必须能启动的前提下，这个块不能直接删掉。在真正的 URDF 到位之前：
+#   * 不要信任占位模型的任何 link/joint 名、原点、质量或限位，别用来做
+#     碰撞检查、TF 查询或抓取规划；
+#   * 原语本身完全不需要 URDF——get_state/move 走 ACS/MCS，正解/逆解都在
+#     PLC 里。运行期运动路径不读这个文件。
+# 真正的 URDF 到位后，替换 urdf.path，再对照它重新核对
+# components[].urdf_link / urdf_joint：Soma 不做交叉校验，名字过期只会在
+# 之后表现为某个 TF 帧缺失。
+#
+# ── 关于 capability id ───────────────────────────────────────────────────────
+# 这台机器人用的是提供方专用的命名空间，不是标准的 robonix/primitive/arm/*
+# 契约：控制柜直接暴露 position/move/home/power，没有关节状态流、没有速度
+# 指令，也没有独立于 get_state 的末端位姿读取。这带来两个 Soma 不会替你
+# 掩盖的后果：
+#   * 它只从 ROS 2 的 robonix/primitive/arm/joint_states 发现机械臂运行状态，
+#     而本提供方不提供，所以这本体的健康/状态快照里没有关节数据；
+#   * Pilot 只看得到 MCP 传输的能力。get_state / move / home 同时声明了
+#     gRPC 与 MCP；power_on / power_off 只有 MCP。用 gRPC 调 power_on 找不到
+#     提供方。
+
+urdf:
+  path: ./urdf/ltg1000_b_6.urdf
+  root_link: base_link
+  model_name: ltg1000_b_6
+
+robot:
+  id: ltg1000_b_6
+  display_name: "LTG1000-B 六轴机械臂"
+  family: manipulator
+  root_part: arm
+
+  # 力/矩与惯量值未知——占位 URDF 里的质量是编的，所以这里不写 mass_kg，
+  # 不把一个猜测当成实测值重复一遍。
+  #
+  # 没有 footprint：这是固定底座机械臂，没有会移动的底盘。Soma 的 footprint
+  # RPC 对本体会返回 FAILED_PRECONDITION；场景摆放必须用安装位姿变换，而不是
+  # footprint。
+  components:
+    - id: arm
+      type: manipulator
+      urdf_link: base_link
+      urdf_joint: J1
+      # 轴序是 PLC 的轴序，不是按机械结构直觉排的；它也是 position[] 的顺序，
+      # 以及 get_state/move 在 ACS 下的顺序。不要重排。
+      exports:
+        - provider_id: hdu_cass_plc
+          capabilities:
+            - { path: robonix/primitive/hdu_cass_plc/get_state, description: "Read measured position: ACS joint angles (deg) or MCS pose (x,y,z mm + rx,ry,rz deg, base frame). Polled — there is no pushed joint-state stream." }
+            - { path: robonix/primitive/hdu_cass_plc/move, description: "Move to an ACS or MCS target; blocks until the axis group arrives. MCS targets outside the configured workspace box are rejected before any frame is sent." }
+            - { path: robonix/primitive/hdu_cass_plc/home, description: "Home to the PLC's built-in HOME pose (ACS [90,-90,0,0,90,0] deg). This really moves the arm." }
+      components:
+        # TCP 是工具点（法兰 + 偏置），不是法兰面。get_state(MCS) 报告的也是
+        # 同一个点，所以只有在真实的工具链确定之后，拿它和占位 URDF 的正解
+        # 对比才有意义。
+        - id: tool
+          type: end_effector
+          urdf_link: tool0
+          urdf_joint: tool0_joint
+          exports: []
+
+    # ── 控制器 ──────────────────────────────────────────────────────────────
+    # CASS/CODESYS 控制柜是一个真实的控制器组件。注册它可以让 Vitals 把
+    # 「PLC 不可达」归因到控制器，而不是泛泛的提供方失败。上电/下电放在这里，
+    # 因为它们是柜子级的，不是关节级的。
+    - id: plc
+      type: controller
+      exports:
+        - provider_id: hdu_cass_plc
+          capabilities:
+            - { path: robonix/primitive/hdu_cass_plc/power_on, description: "Servo enable (MCP-only). The brake releases here; a vertical axis can sag. ACK waits on the PLC's internal powerDone, up to 20 s." }
+            - { path: robonix/primitive/hdu_cass_plc/power_off, description: "Servo disable (MCP-only). Not an emergency stop: there is no abort in this protocol, and a disabled vertical axis can drop." }
+
+description:
+  summary: "Fixed-base 6-DOF arm behind an HDU/CASS (CODESYS) cabinet; motion is ACS/MCS position commands with FK/IK inside the PLC."
+  can_do:
+    - "read the measured position in ACS (6 joint angles) or MCS (x,y,z + rx,ry,rz)"
+    - "move to an ACS or MCS target and block until arrival"
+    - "home to the PLC's built-in HOME pose"
+    - "enable and disable the servos (MCP only)"
+    - "reject MCS targets outside the deploy-side Cartesian workspace box before sending a frame"
+  cannot_do:
+    - "stop a motion already sent: the protocol has no halt command, so an e-stop must be a separate hard circuit"
+    - "control speed: there is no speed field; speed is a PLC-side constant"
+    - "stream joint states or publish odometry — position is polled through get_state, so Soma has no arm state for this body"
+    - "report a true enable/homed state: powered/homed are this process's inferences, reset on restart or link loss"
+    - "operate as a mobile base, or grasp anything (no gripper on this machine)"
+    - "recover from a dirty disconnect on its own: the PLC is single-session and needs a power cycle after a bare close"
+  notes:
+    - "urdf/ltg1000_b_6.urdf is a placeholder, not a measured model. Do not use it for collision, TF or planning decisions."
+    - "A full zero target is rejected by the primitive by default; use home instead."
+    - "MCS motion needs the PLC to implement IK; reading MCS needs FK. If FK is missing, get_state returns plc_status=2 and the manifest should set supports_mcs: false."
