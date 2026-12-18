@@ -1,7 +1,6 @@
 manifestVersion: 1
 name: robot-ltg1000-b6
 
-# ── 目录元数据 ─────────────────────────────────────────────────────────────
 catalog:
   name: robonix.robot.hdu.ltg1000_b6
   version: 0.1.0
@@ -55,7 +54,7 @@ system:
 
 primitive:
   - name: hdu_cass_plc
-    url: https://github.com/syswonder/primitive-hdu-cass-plc
+    url: https://github.com/syswonder/primitive-hdu-cass-plc-rbnx.git
     branch: main
     # 传输：get_state / move / home 挂 gRPC + MCP；power_on / power_off 仅 MCP。
     # 构建必须用 `rbnx codegen --mcp`（包内 scripts/build.sh 已带），否则
