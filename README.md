@@ -1,6 +1,6 @@
 # robot-lbbbd-ltg1000_b6 — LTG1000-B 六轴机械臂 Robonix 部署
 
-目录名（catalog name）：`robonix.robot.hdu.ltg1000_b6`。
+目录名（catalog name）：`robonix.robot.lbbbd.ltg1000_b6`。
 
 这是固定底座 LTG1000-B 六自由度工业机械臂的 Robonix 部署，机械臂背后是一台
 HDU / CASS 控制柜（CODESYS）。控制柜由

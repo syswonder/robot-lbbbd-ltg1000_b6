@@ -2,7 +2,7 @@ manifestVersion: 1
 name: robot-ltg1000-b6
 
 catalog:
-  name: robonix.robot.hdu.ltg1000_b6
+  name: robonix.robot.lbbbd.ltg1000_b6
   version: 0.1.0
   description: >-
     六轴工业机械臂（LTG1000-B-6）部署：控制柜（HDU / CASS）经原语 hdu_cass_plc
