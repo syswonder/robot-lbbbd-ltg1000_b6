@@ -1,176 +1,75 @@
-# robot-lbbbd-ltg1000_b6 — LTG1000-B 六轴机械臂 Robonix 部署
+# robot-lbbbd-ltg1000_b6
 
-目录名（catalog name）：`robonix.robot.lbbbd.ltg1000_b6`。
+Robonix deployment for a fixed-base LTG1000-B 6-DOF industrial arm. 
 
-这是固定底座 LTG1000-B 六自由度工业机械臂的 Robonix 部署，机械臂背后是一台
-HDU / CASS 控制柜（CODESYS）。控制柜由
-[primitive-hdu-cass-plc](https://github.com/syswonder/primitive-hdu-cass-plc) 软件包通过自定义
-AA55 二进制 TCP 协议驱动。该进程自己持有 PLC socket：帧、CRC、SEQ 和连接池都在包内的
-`plc_sdk` 里，因此没有单独的传输原语，也没有第二段 gRPC 跳转。提供方实现五条
-`robonix/primitive/hdu_cass_plc/*` 契约——`get_state`、`move`、`home` 走 gRPC 与 MCP，
-`power_on` / `power_off` 只走 MCP。正解与逆解都在 PLC 内完成，本层不做任何坐标换算。
+![LTG1000-B 6-axis industrial arm](assets/robot.jpg)
 
-![LTG1000-B 六自由度工业机械臂](assets/LTG1000-B-6.png)
+## Hardware
 
-## 硬件与平台
+| Component | Content | Deployment configuration |
+| --- | --- | --- |
+| Arm | LTG1000-B, 6 axes, fixed base | No mobile base, no navigation; joint limits are enforced by the PLC |
+| Controller | HDU / CASS control cabinet (CODESYS) | `AA55` binary TCP; default `192.168.0.104:2000`, see `config/workcell.yaml` → `tcp` |
+| End effector | None | No gripper on this machine; the MCS tool point is flange + offset |
+| Sensors | None | No camera, no LiDAR; no pushed joint-state stream |
+| Kinematics | FK and IK inside the PLC | This layer performs no coordinate conversion; the workspace box for MCS targets is enforced by this deployment |
+| Platform | Python 3 + Robonix system services | atlas, soma, vitals, executor, pilot, liaison; no ROS 2 graph |
 
-| 项目 | 内容 |
-|---|---|
-| 机械臂 | LTG1000-B，6 轴，固定底座——无移动底盘、无导航 |
-| 控制器 | HDU / CASS 控制柜（CODESYS），`AA55` TCP；默认 `192.168.0.104:2000`（`config/workcell.yaml` → `tcp`） |
-| 末端执行器 | 无——本机没有夹爪 |
-| 传感器 | 本栈无传感器——无相机、无激光雷达 |
-| 运动学 | 正解与逆解都在 PLC 内；关节限位由 PLC 判定 |
-| 平台 | Python 3；Robonix 系统服务（atlas、soma、vitals、executor、pilot、liaison）；没有 ROS 2 图 |
+The PLC target and the Cartesian workspace box live in `config/workcell.yaml`
+(template: `config/workcell.example.yaml`). The real file is machine-local and
+git-ignored; copy it from the template during setup.
 
-## 软件包
+## Repository layout
 
-| 软件包 | 来源 | 作用 |
-|---|---|---|
-| `hdu_cass_plc` | [`syswonder/primitive-hdu-cass-plc`](https://github.com/syswonder/primitive-hdu-cass-plc) —— 清单里的 `url:` | 唯一的原语：五条契约共享一个 PLC socket；`plc_sdk`（AA55 帧、CRC、SEQ、连接池）在包内 |
-| 本体 | [`soma.yaml`](soma.yaml) + [`urdf/ltg1000_b_6.urdf`](urdf/ltg1000_b_6.urdf) | Soma 本体描述；URDF 是占位模型，不是实测模型 |
-
-已提交的清单用 `url:` + `branch: main` 解析原语；`rbnx build` 会把它克隆到
-`rbnx-boot/cache/primitive-hdu-cass-plc/`（同一仓库的所有实例共用），再运行它的
-`scripts/build.sh`。两个脚本都优先使用被 gitignore 的 `robonix_manifest.local.yaml`（若存在）；
-本仓库不需要它。
-
-清单同时启动系统服务：atlas `127.0.0.1:50051`、soma `127.0.0.1:50091`（读 `soma.yaml`）、
-vitals `127.0.0.1:50093`、executor `127.0.0.1:50061`、pilot `127.0.0.1:50071`、liaison
-`127.0.0.1:50081`。
-
-## 契约
-
-五条都是 `mode: rpc` —— MCP 是传输而不是模式，所以 `.toml` 文件与传输无关。
-
-| 契约 | gRPC | MCP | 请求 | 应答附加字段 |
-|---|:---:|:---:|---|---|
-| `get_state` | ✅ | ✅ | `coord_system` | `position[]`、`busy`、`valid`、`powered`、`homed` |
-| `move` | ✅ | ✅ | `coord_system`、`position`（ACS：`dof` 个；MCS：3 或 6 个） | `elapsed_s`、`limit_detail` |
-| `home` | ✅ | ✅ | — | `busy`、`elapsed_s` |
-| `power_on` | — | ✅ | — | — |
-| `power_off` | — | ✅ | — | — |
-
-应答共有字段为 `transport_ok` / `transport_error` / `plc_status` / `plc_err`；只要
-`transport_ok` 为 false，`plc_status` 就是 `-1`。每个请求还带可选的 `target_host` /
-`target_port`——留空时用 `workcell.yaml` 里的 `tcp` 目标。
-
-- `coord_system=0`（ACS）——六个关节角，单位度，顺序等于 `joint_names` 与 PLC 的轴序。
-  不要按机械结构直觉重排。
-- `coord_system=1`（MCS）——x,y,z 单位 mm，加 rx,ry,rz 单位度，基座系，欧拉 XYZ
-  （`R = Rz·Ry·Rx`）。
-- `position` 是变长的——ACS 必须正好 6 个。MCS 接受 3 个（只给平移；姿态按 0 补齐）
-  或 6 个（平移 + 姿态）。其它长度一律回 `transport_error=7`，不发帧。
-- 不做单位换算——单位填错不会报错，只是会走到别的地方。
-- `move` / `home` 阻塞到 ACK——PLC 在动作完成后才应答，所以返回即表示轴组已到位。
-- `power_on` 不是瞬时返回——它要等 PLC 内部的 `powerDone`（最长 20 s；`power_timeout_s:
-  25.0`）。抱闸在这里松开，所以垂直轴可能下沉。
-- `get_state` 是只读的，任何时刻都可调用。`power_on` 之前回 `plc_status=4` 是设备在说
-  「未使能」；链路是好的。
-- `powered` / `homed` 是推断值，由本进程的命令历史推算，不是 PLC 上报的状态。重启、
-  断链、或 PLC 回 `status=4` 时会归零。
-- 没有 `stop`、没有速度字段、没有推送的关节状态流——协议里都没有。急停必须走独立硬回路。
-
-## 模型入口（Pilot → Executor → MCP）
-
-Robonix 通过 pilot（VLM）→ RTDL → executor → MCP 访问模型，而不是外部 MCP 客户端。
-pilot 的目录只列出 MCP 传输的能力，MCP 工具名是契约 ID 的末段（`get_state`、`move`、`home`、
-`power_on`、`power_off`）——由框架推出，不可配置。因为 `power_on` / `power_off` 只有 MCP，
-gRPC 客户端找不到这两条的提供方。
-
-本部署不带任务级技能：上面五个工具就是模型可见的全部接口。也没有确认环节——模型发出
-动作节点就会被执行。软件侧的保护只有原语里的逐命令校验加一个较窄的 `workspace` 盒子；
-急停必须硬件接线。
-
-`system.pilot` 已在清单里；它的三个 VLM 字段从 boot 进程的环境变量展开：
-
-```yaml
-system:
-  pilot:
-    listen: 127.0.0.1:50071
-    log: info
-    vlm:
-      upstream: ${VLM_BASE_URL}
-      api_key: ${VLM_API_KEY}
-      model: ${VLM_MODEL}
-      api_format: openai
+```text
+robot-lbbbd-ltg1000_b6/
+├── robonix_manifest.yaml          # robot deployment manifest (system + primitive)
+├── soma.yaml                      # robot body and capability description
+├── urdf/ltg1000_b_6.urdf          # placeholder model (description only, not used for motion control)
+├── config/
+│   └── workcell.example.yaml      # PLC target + Cartesian workspace box template
+├── assets/robot.jpg               # robot preview image
+├── scripts/
+│   ├── build.sh                   # prepare .venv and build the packages in the manifest
+│   └── start.sh                   # source .vlmkey and boot the stack
+├── .vlmkey.example                # VLM environment template
+├── LICENSE
+└── README.md
 ```
 
-`vlm` 要保留为块映射——写成 `vlm: {upstream: ${...}, ...}` 会让 YAML 把 `${...}` 里的 `{`
-当成嵌套映射解析，boot 读不了清单。
+`config/workcell.yaml`, `.vlmkey`, `robonix_manifest.local.yaml`, `rbnx-build/`,
+`rbnx-boot/`, and `.venv/` are local-only files covered by `.gitignore`.
 
-```bash
-cp .vlmkey.example .vlmkey
-chmod 600 .vlmkey                 # 然后填上三个值
+## Prepare
 
-bash scripts/start.sh             # source .vlmkey，然后 rbnx boot
-rbnx caps                         # hdu_cass_plc [ACTIVE], pilot [ACTIVE]
-rbnx tools                        # 五个 MCP 工具
-rbnx ask "..."                    # 或 rbnx chat
-```
+### Prerequisites
 
-三个变量都必填。裸 `rbnx boot` 不会 source `.vlmkey`，需要先在当前 shell 里 export；少一个
-会让整个栈失败（`missing required pilot config`），而不是起一个半死的 pilot。
 
-## 安全闸与错误码
+- Network: The host must also be able to route to the
+  control cabinet, and the cabinet address must be listed in
+  `config/workcell.yaml` → `tcp.allowed_hosts`.
+- Pilot VLM key:
+  ```bash
+  cp .vlmkey.example .vlmkey
+  chmod 600 .vlmkey                 # then fill in the three values
+  source .vlmkey                    # or: set -a; . ./.vlmkey; set +a
+  ```
 
-本原语没有 `motion_enabled` 总开关：INIT 成功后所有契约都可用。真正保护机器的是每条命令
-发帧前的校验：
+> **Never commit `.vlmkey` or `robonix_manifest.local.yaml`.** `.gitignore`
+> excludes both, but a key can still leak through shell history, logs, editor
+> settings, or screenshots. If a key is exposed, rotate it immediately. Keep the
+> checked-in manifest free of credentials.
 
-- 工作空间框——`move` 把超出 `workcell.yaml`（`workspace`）笛卡尔框的 MCS 目标拒掉，
-  回 `transport_error=12`、`plc_status=-1`、`elapsed_s=0`，越限的轴写进 `limit_detail`。
-  ACS 目标原样透传，由 PLC 自己的关节限位判定：本层不做运动学，不保留第二份可能与真机漂移
-  的 DH 参数。3 个分量的 MCS 目标只检查调用方真正指定的那三个轴。
-- 全零目标——默认拒绝全零目标（`reject_zero_target`）；agent 构造的空请求天然全零，
-  放行等于让臂冲回零位。要回零请用 `home`。
-- 白名单——不在 `tcp.allowed_hosts` 里的目标在发 SYN 前就被拒（`transport_error=6`）。
-  只做精确匹配，不支持 CIDR；`[]` / `null` 表示不限，必须显式写出。
-- 参数检查——`coord_system` 不对、`position` 长度不对、NaN、以及 `supports_mcs: false`
-  都回 `transport_error=7`，不发帧。
-- 就绪状态——`powered` / `homed` 是推断值；判断用 `valid` + `plc_status`，不要只看
-  `powered`。
 
-`transport_error`——链路这一侧的码：
+### Configure the robot
 
-| 码 | 含义 | 该查哪里 |
-|---|---|---|
-| 0 | 无 | — |
-| 1 | 建连失败 / 通道已失效 | 臂断电、IP/端口、白名单、PLC 需断电复位 |
-| 2 | 发送失败 | 连接被对端关闭 |
-| 3 | 等 ACK 超时 | 动作时间超过估算值，或 PLC 卡住 |
-| 4 | 应答格式错 | 固件 / 协议版本不一致 |
-| 5 | 排队超时（忙） | 同一台臂上并发命令太多 |
-| 6 | 目标不在白名单 | `workcell.yaml` → `tcp.allowed_hosts` |
-| 7 | 参数非法（未发帧） | 长度、坐标系、NaN、全零目标 |
-| 11 | 原语未初始化 | `on_init` 失败 |
-| 12 | 超出工作空间（未发帧） | `workcell.yaml` → `workspace`；细节看 `limit_detail` |
-
-8 / 9 / 10 已退役（原 gRPC 上游提供方用）；值不复用，免得旧日志被误读。
-
-`plc_status`——PLC 自己的回答：
-
-| 码 | 含义 | 触发条件 |
-|---|---|---|
-| 0 | OK | 命令完成 |
-| 1 | 参数非法 | `LEN<2`、`TYPE/SYSTEM > 1`、`TYPE` 与固件 `CoordType` 不符 |
-| 2 | 运动出错 | `plc_err` 是运动块的 `ErrorID` |
-| 3 | 未知命令 | `CASE` 落到 `ELSE` |
-| 4 | 未使能 / 未就绪 | `NOT powerDone` 或 `NOT RAP_Valid`；`READ_POS` 也回 4 |
-| 5 | PLC 内部等超时 | 上电等 20 s、运动等 120 s |
-
-`transport_ok=false` 时 `plc_status` 恒为 `-1`（PLC 根本没说话）。所以 `plc_status=2` 表示
-「链路好、设备拒绝」；`plc_status=4` 通常只是「还没上电」。现场在 `plc_status=2` 下观测到过
-`plc_err` 38（超限）、10（不可达）和 151（固件忽略）；其它值只有随使用逐渐积累。
-
-## 工位与清单配置
-
-现场事实放在一个文件里，`config/workcell.yaml`：跟谁说话、允许谁驱动（`tcp`）和
-可以走到哪（`workspace`）。它不入库（含现场私有地址，已在 `.gitignore` 里）；从模板
-[`config/workcell.example.yaml`](config/workcell.example.yaml) 复制：
+Site facts live in one file, `config/workcell.yaml`: who to talk to, who is
+allowed to drive it (`tcp`), and where the arm may go (`workspace`). It is not
+checked in (it contains site-private addresses); copy it from the template:
 
 ```bash
 cp config/workcell.example.yaml config/workcell.yaml
-# 然后按现场收窄 tcp.allowed_hosts 与 workspace
+$EDITOR config/workcell.yaml   # narrow tcp.allowed_hosts and workspace for the site
 ```
 
 ```yaml
@@ -181,163 +80,323 @@ tcp:
 
 workspace:
   enabled: true
-  x: [-1270.0, 1270.0]      # mm，基座系
+  x: [-1270.0, 1270.0]      # mm, base frame
   y: [-1270.0, 1270.0]
-  z: [-200.0, 1270.0]       # 工作面以下就撞
-  rx: null                  # null = 不限
+  z: [-200.0, 1270.0]       # below the work surface means a collision
+  rx: null                  # null = unlimited
   ry: null
   rz: null
 ```
 
-- `tcp`——默认目标与白名单。`target_host` / `target_port` 留空的请求打到这里。白名单精确
-  匹配（IP 或主机名），不支持网段；默认目标会自动并入白名单。缺 `host` / `port` /
-  `allowed_hosts` 会让 INIT 失败——绝不退化成「随便哪台机器」或「谁都能驱动」。
-- `workspace`——基座系里的笛卡尔框，闭区间（`min <= v <= max`）。只判 MCS 目标，在
-  发帧前判；ACS 目标交给 PLC 的关节限位。模板里的 x/y 是可达包络，不是工位：现场要收窄。
-  `z=-200` 是工作面以下的下限——不要为了跑通测试把它调低。
-- 解析器——刻意做得很小的 YAML 子集（小节 + 缩进键；文件本身仍是合法 YAML）。未知小节 /
-  键、重复键、缺必填键、类型错、区间写反都会让 INIT 失败并报出行号。文件缺失或读不了也让
-  INIT 失败。`workspace.enabled: false` 允许但会打 warning：`move` 就不再拦截任何 MCS 目标。
-- INIT 时只读一次——改完要重启栈。
-- 路径解析——绝对路径 → 部署根（从包根向上找第一个含 `robonix_manifest*.yaml` 的目录）→
-  `$RBNX_INVOCATION_CWD`（实测是包目录，单靠它不可靠）→ 当前目录 → 包根。部署根那一级是
-  `path:` 与缓存（`url:`）包的正常路径。
+- `tcp` — default target and allowlist. Requests that leave `target_host` /
+  `target_port` empty go here. The allowlist matches exactly (IP or hostname),
+  with no CIDR support; the default target is automatically added. Missing
+  `host` / `port` / `allowed_hosts` makes INIT fail — it never degrades to
+  "any machine" or "anyone may drive it".
+- `workspace` — Cartesian box in the base frame, closed interval
+  (`min <= v <= max`). Only MCS targets are checked, before any frame is sent;
+  ACS targets are handed to the PLC's joint limits. The template's x/y values
+  are the reachable envelope, not a workcell: narrow them for the site. `z=-200`
+  is the lower bound below the work surface — do not lower it just to make a
+  test pass.
+- Parser — deliberately a tiny YAML subset (sections + indented keys; the file
+  itself is still valid YAML). Unknown sections or keys, duplicate keys, missing
+  required keys, wrong types, or an inverted range all make INIT fail and report
+  the line number. A missing or unreadable file also makes INIT fail.
+  `workspace.enabled: false` is allowed but logs a warning: `move` then stops
+  blocking any MCS target.
+- Read once at INIT — restart the stack after editing.
+- Path resolution — absolute path → deployment root (first directory upward
+  from the package root containing `robonix_manifest*.yaml`) →
+  `$RBNX_INVOCATION_CWD` (observed to be the package directory; not reliable on
+  its own) → current directory → package root. The deployment root is the
+  normal location for `path:` and cached (`url:`) packages.
 
-清单 `config:` 键（详见 [config.spec](https://github.com/syswonder/primitive-hdu-cass-plc/blob/main/config.spec)）：
+Manifest `config:` keys:
 
-| 键 | 默认值 | 含义 |
-|---|---|---|
-| `dof` | 必填 | 关节数（1..6）；决定 ACS 长度与 `get_state` 输出个数；关节名 `J1..J<dof>` 自动生成 |
-| `supports_mcs` | `true` | `false` 时 MCS 请求回 `transport_error=7` |
-| `reject_zero_target` | `true` | 拒绝全零 `move` 目标 |
-| `workcell_file` | `config/workcell.yaml` | 现场事实文件的位置 |
-| 传输调参 | 见 spec | 超时、队列深度、冷却、速度估算 |
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dof` | required | Joint count (1..6); determines ACS length and `get_state` output count; joint names `J1..J<dof>` are generated |
+| `supports_mcs` | `true` | When `false`, MCS requests return `transport_error=7` |
+| `reject_zero_target` | `true` | Reject an all-zero `move` target |
+| `workcell_file` | `config/workcell.yaml` | Location of the site-facts file |
+| Transport tuning | see spec | Timeouts, queue depth, cooldown, speed estimation |
 
-已知表之外的传输键会让 INIT 失败。清单里的 `allowed_hosts` / `default_port` 会被忽略并打
-warning——白名单和端口只在 `workcell.yaml` 里定义。
+Transport keys outside the known table make INIT fail. `allowed_hosts` /
+`default_port` in the manifest are ignored with a warning — the allowlist and
+port are defined only in `workcell.yaml`.
 
-## 急停、断连与恢复
 
-- AA55 里没有 STOP 命令，也没有软件中止。`power_off` 是伺服失能，不是急停：失能的
-  垂直轴会下坠。真正的急停必须是独立硬回路。
-- 单会话——PLC 一次只服务一个连接。发往同一 `host:port` 的请求在进程内排队串行；
-  等不到锁（超过 `queue_timeout_s`）的调用方回 `transport_error=5`。
-- 通道失效后不自动重连——如果帧已经发出、通道随后失效（`transport_error` 1–4），
-  该目标被标记为 *poisoned*（中毒）；后续请求快速失败，回 `transport_error=1`。恢复方法是
-  给 PLC 断电重启并重启服务。只是*建连*失败则只开始 `connect_backoff_s`（5 s）冷却。
-  刚建好的连接 PING 不应答时，会在 `reconnect_grace_s`（8 s）后重试一次。
-- 关栈是一次握手——`0x0A` → ACK → 等 PLC 的 FIN。裸关 socket（`kill -9`、拔网线、
-  客户端崩溃）会让 PLC 卡在旧会话上：TCP 连得上，但帧永远不应答，只能断电复位。要正常关闭
-  栈（`Ctrl-C` / `rbnx shutdown`）；正常关闭后等约 8 s 再重连，因为 PLC 需要这段时间回到
-  `Accept` 状态。
-- 关栈也会让伺服失能（原语配置里的 `shutdown_power_off: true`，默认开）。本进程实际
-  连着链的每个目标在关会话前各发一次 `POWER_OFF`，这样停栈之后不会留下一台使能着的臂。
-  它不给没连过的目标发帧，也不给已中毒的通道发——那些只会卡在握手超时上。这不是急停，
-  也不会中止在途运动；失能后的垂直轴可能下沉，和手动 `power_off` 一样。每个目标最长等
-  `power_timeout_s`（25 s）；失败只记日志，关闭流程照常走完。只有现场要求「停栈不改变
-  使能状态」时才设 `false`。
-- 空闲超时保持 0——每次断开都要握手，而 PLC 是单会话，所以连接在进程整个生命周期内
-  保持常驻。
-- 急停复位之后——先在柜子/示教器上清故障，boot 后只读，调 `get_state`：`plc_status=4`
-  表示「未使能」且链路正常。然后按 PLC 要求的顺序走：`power_on`（MCP）→ `home` → `move`。
-  只读检查通过前不要发运动命令。
-
-INIT 本身不建连——它只解析 `workcell.yaml` 并建连接池。控制柜还关着的时候 boot，代价只是
-一次失败的请求（外加冷却），不是 INIT 失败。
-
-## URDF
-
-`urdf/ltg1000_b_6.urdf` 是占位模型，不是实测模型：它的 link/joint 链、DH 参数、质量和
-限位是从 PLC 侧常量和少量试探点重建的，不是来自厂商 CAD 或标定。它给 Soma 用（`soma.yaml`
-里的 `urdf.path`）；只要求可读，并能在 RViz 里显示出一条看起来合理的六轴链。
-
-运行期运动路径完全不读它：`get_state` / `move` 走 ACS/MCS，正解和逆解都在 PLC 里。
-在真正的 URDF 到位之前，不要用这个文件做碰撞检查、TF 查询或抓取规划。换掉它时，要重新核对
-`soma.yaml` 里的 `components[].urdf_link` / `urdf_joint`——Soma 不做交叉校验，名字过期只会在
-之后表现为某个 TF 帧缺失。
-
-## 前置条件
-
-- Robonix 工具链——`rbnx` 在 `PATH` 上，按 Robonix 的安装说明安装（克隆
-  `syswonder/robonix` 后 `make install`，再 `rbnx setup <robonix 源码目录>`）。
-- Python 3 + venv——`scripts/build.sh` 会创建 `.venv`（`--system-site-packages`）并固定
-  `grpcio`、`protobuf`、`grpcio-tools`、`mcp`、`fastmcp`、`pyyaml`。Debian/Ubuntu 上需要装
-  `python3-venv`。
-- Pilot VLM key——`cp .vlmkey.example .vlmkey && chmod 600 .vlmkey`，然后填
-  `VLM_BASE_URL`、`VLM_API_KEY`、`VLM_MODEL`。`scripts/start.sh` 会 source 这个文件；
-  裸 boot 需要先 export。
-- 网络——到控制柜的路由，以及它的地址写进 `config/workcell.yaml` → `tcp.allowed_hosts`。
-- 不需要安装 ROS 2。
-
-## 构建
+## Build and boot
 
 ```bash
+# Standard entry: prepare .venv and build the packages declared in the manifest
 bash scripts/build.sh
+bash scripts/start.sh
 ```
 
-`build.sh` 是标准入口。它准备部署 venv，把 `RBNX_CODEGEN_PYTHON` 和 `PATH` 指向它，然后构建
-清单里声明的每个软件包（`--no-update-check` 跳过构建前的更新检查——首次构建时如果原语
-还没在 `rbnx-boot/cache/` 里，会克隆过去）。原语的 `scripts/build.sh` 运行：
+`build.sh` is the standard entry. It prepares the deployment venv, points
+`RBNX_CODEGEN_PYTHON` and `PATH` at it, and builds every package declared in the
+manifest (`--no-update-check` skips the pre-build update check — on the first
+build the primitive is cloned into `rbnx-boot/cache/` if it is not there yet).
+The primitive's `scripts/build.sh` runs:
 
 ```bash
 rbnx codegen -p "$PKG" --mcp
 ```
 
-然后对 `hdu_cass_plc/`（含 `plc_sdk`）做一次只查语法的 AST 检查。`--mcp` 必须带：
-处理函数的入参/返回值注解用到了生成的 `hdu_cass_plc_mcp` 模块，所以不带它的构建会在
-import 期就失败，而不是等到第一次 MCP 调用。
+and then an AST syntax-only check over `hdu_cass_plc/` (including `plc_sdk`).
+`--mcp` is mandatory: handler parameter/return annotations use the generated
+`hdu_cass_plc_mcp` module, so a build without it fails at import time rather
+than on the first MCP call.
 
-只重建原语（首次构建后它就在原语仓库的缓存 checkout 里；或者克隆 `primitive-hdu-cass-plc`
-并在那里跑 `rbnx build -p`）：
+To rebuild only the primitive (after the first build it sits in the cached
+checkout in `rbnx-boot/cache/`):
 
 ```bash
-rbnx build -p rbnx-boot/cache/primitive-hdu-cass-plc
+rbnx build -p rbnx-boot/cache/<primitive checkout>
 ```
 
-首次 boot 之前先跑一次构建——`rbnx boot` 的内联构建兜底不会用同样的方式设置
-`RBNX_CODEGEN_PYTHON`。
+Run a build once before the first boot — `rbnx boot`'s inline build fallback
+does not set `RBNX_CODEGEN_PYTHON` the same way.
 
-## 启动
+Bare entry — export the three VLM variables, then put `.venv/bin` first on
+`PATH`:
 
 ```bash
-# 标准入口：source .vlmkey，把 .venv/bin 放最前，然后 boot
-#（总是带 --no-update-check，跳过 boot 前的拉取）
-bash scripts/start.sh
-
-# 裸入口——先 export 三个 VLM 变量，再把 .venv/bin 放到 PATH 最前
 export VLM_BASE_URL=... VLM_API_KEY=... VLM_MODEL=...
 export PATH="$PWD/.venv/bin:$PATH"
 rbnx boot -f ./robonix_manifest.yaml
 ```
 
-`.venv/bin` 在运行期也重要，不只是构建期：加载原语时 `robonix-api` 会 import
-`mcp` / `fastmcp`，它们装在 venv 里。`scripts/start.sh` 会设置 PATH；裸 `rbnx boot` 不会。
+`.venv/bin` matters at runtime too, not just at build time: when loading the
+primitive, `robonix-api` imports `mcp` / `fastmcp`, which are installed in the
+venv. `scripts/start.sh` sets PATH; a bare `rbnx boot` does not. Both `start.sh`
+and `build.sh` prefer a local `robonix_manifest.local.yaml` (if present) and
+otherwise use `robonix_manifest.yaml`.
 
-启动后：
+After boot:
 
 ```bash
-rbnx caps     # hdu_cass_plc [ACTIVE], pilot [ACTIVE]
+rbnx caps     # hdu_cass_plc [ACTIVE]
 rbnx tools    # get_state / move / home / power_on / power_off
+rbnx ask "..." # or rbnx chat
 ```
 
-没有 `motion_enabled` 开关可拨。boot 后先做只读：调 `get_state` 并检查 `plc_status`，确认
-无误再发任何运动；「先只读」是流程要求，不是总开关强制执行的。
+Stop the stack:
 
-## 验收记录
+```bash
+rbnx shutdown -f robonix_manifest.yaml
+```
 
-| 阶段 | 命令 | 预期 |
-|---|---|---|
-| 静态 | `bash scripts/build.sh` | codegen（proto + MCP）和 AST 检查通过；不访问网络 |
-| 单元 | `python3 -m unittest discover -s tests -t tests`（在原语仓库） | 所有测试通过；不连 PLC、不需要运行时 |
-| 启动 | `bash scripts/start.sh`，然后 `rbnx caps` | 系统服务起来；`hdu_cass_plc` 和 `pilot` ACTIVE |
-| 只读 | `power_on` 之前用 MCP `get_state`，`coord_system=0` | `transport_ok=true`；已使能则 `plc_status=0`，未使能则 `4`（链路仍正常） |
-| 上电 | MCP `power_on` | 等 PLC 的 `powerDone`（最长 20 s）后才 ACK；抱闸松开可能让垂直轴下沉 |
-| 回零 | 走 MCP 或 gRPC 的 `home` | 原生 HOME（0x03）；PLC 完成后返回；位姿由 PLC 定义 |
-| 运动（ACS） | `move`，`coord_system=0`，六个关节角 | 到位；关节限位由 PLC 判（越限回 `plc_status=2`） |
-| 运动（MCS） | `move`，`coord_system=1`，框内三个值 | 姿态按 0 补齐；臂到位 |
-| 拒绝（工作空间） | `z=-200` 以下的 MCS 目标 | `transport_error=12`、`plc_status=-1`、`elapsed_s=0`，`limit_detail` 指出越限轴，臂不动 |
-| 拒绝（参数） | 5 元素 position / NaN / 全零 / 主机不在白名单 | `transport_error` 7 / 7 / 7 / 6，不发帧 |
-| 关栈 | `Ctrl-C` / 正常停止 | （会话正常时）`POWER_OFF` → `0x0A` → ACK → FIN；约 8 s 后 PLC 重新接受连接 |
-| 脏断开 | `kill -9` 或拔网线 | PLC 卡在旧会话上；需要断电重启再重启服务 |
+Unit tests live in the primitive repository (see its README); this deployment
+repository has no Python unit tests of its own.
 
-验收后在这里填上机器人版本、Robonix commit（`git -C <robonix> rev-parse HEAD`）和实测值。
+Operator endpoints from `robonix_manifest.yaml`:
+
+| Service | Listen address |
+| --- | --- |
+| Atlas | `127.0.0.1:50051` |
+| Executor | `127.0.0.1:50061` |
+| Pilot | `127.0.0.1:50071` |
+| Liaison | `0.0.0.0:50081` |
+| Soma | `127.0.0.1:50091` |
+| Vitals | `127.0.0.1:50093` |
+
+All but Liaison listen on loopback only; Liaison binds `0.0.0.0`, so keep the
+host on a trusted network, or change it back to `127.0.0.1` if needed.
+
+## Contracts and model entry
+
+All five are `mode: rpc` — MCP is a transport, not a mode, so the `.toml` files
+are transport-agnostic.
+
+| Contract | gRPC | MCP | Request | Extra response fields |
+|---|:---:|:---:|---|---|
+| `get_state` | ✅ | ✅ | `coord_system` | `position[]`, `busy`, `valid`, `powered`, `homed` |
+| `move` | ✅ | ✅ | `coord_system`, `position` (ACS: `dof` values; MCS: 3 or 6) | `elapsed_s`, `limit_detail` |
+| `home` | ✅ | ✅ | — | `busy`, `elapsed_s` |
+| `power_on` | — | ✅ | — | — |
+| `power_off` | — | ✅ | — | — |
+
+Common response fields are `transport_ok` / `transport_error` / `plc_status` /
+`plc_err`; whenever `transport_ok` is false, `plc_status` is `-1`. Every request
+also carries optional `target_host` / `target_port` — when empty, the `tcp`
+target from `workcell.yaml` is used.
+
+- `coord_system=0` (ACS) — six joint angles in degrees, in the order of
+  `joint_names` and the PLC's axis order. Do not reorder by mechanical
+  intuition.
+- `coord_system=1` (MCS) — x,y,z in mm plus rx,ry,rz in degrees, base frame,
+  Euler XYZ (`R = Rz·Ry·Rx`).
+- `position` is variable-length — ACS must be exactly 6. MCS accepts 3 (translation
+  only; orientation padded with zeros) or 6 (translation + orientation). Any
+  other length returns `transport_error=7` without sending a frame.
+- No unit conversion — a wrong unit does not error; it just goes somewhere else.
+- `move` / `home` block until ACK — the PLC replies only after motion completes,
+  so returning means the axis group has arrived.
+- `power_on` does not return immediately — it waits for the PLC's internal
+  `powerDone` (up to 20 s; `power_timeout_s: 25.0`). The brake releases here, so
+  a vertical axis can sag.
+- `get_state` is read-only and callable at any time. `plc_status=4` before
+  `power_on` is the device saying "not enabled"; the link is fine.
+- `powered` / `homed` are inferred values derived from this process's command
+  history, not states reported by the PLC. They reset on restart, link loss, or
+  when the PLC returns `status=4`.
+
+Robonix accesses the model through pilot (VLM) → RTDL → executor → MCP, not an
+external MCP client. The pilot catalog lists only capabilities on the MCP
+transport, and MCP tool names are the last segment of the contract ID
+(`get_state`, `move`, `home`, `power_on`, `power_off`) — derived by the
+framework, not configurable. Because `power_on` / `power_off` are MCP-only, gRPC
+clients cannot find a provider for them.
+
+This deployment has no task-level skills: the five tools above are the entire
+interface visible to the model. There is also no confirmation step — the model
+emits an action node and it is executed. Software-side protection is limited to
+the primitive's per-command validation plus a narrow `workspace` box; the
+emergency stop must be hard-wired.
+
+## Safety and bring-up order
+
+There is no `stop`, no speed field, and no pushed joint-state stream — none of
+them exist in the protocol. The emergency stop must be a separate hard circuit.
+This primitive has no `motion_enabled` master switch: after INIT succeeds, all
+contracts are available. What actually protects the machine is the validation
+before each command sends a frame:
+
+- Workspace box — `move` rejects MCS targets outside the Cartesian box in
+  `workcell.yaml` (`workspace`) with `transport_error=12`, `plc_status=-1`,
+  `elapsed_s=0`, and writes the offending axes into `limit_detail`. ACS targets
+  pass through as-is and are judged by the PLC's own joint limits: this layer
+  does not do kinematics and does not keep a second copy of DH parameters that
+  could drift from the real machine. A 3-component MCS target only checks the
+  three axes the caller actually specified.
+- Zero target — an all-zero target is rejected by default
+  (`reject_zero_target`); an empty request built by an agent is naturally
+  all-zero, and letting it through would send the arm back to zero. Use `home`
+  to return to zero.
+- Allowlist — a target not in `tcp.allowed_hosts` is rejected before the SYN is
+  sent (`transport_error=6`). Exact match only, no CIDR; `[]` / `null` means
+  unrestricted and must be written explicitly.
+- Parameter checks — a bad `coord_system`, a wrong `position` length, NaN, and
+  `supports_mcs: false` all return `transport_error=7` without sending a frame.
+- Readiness — `powered` / `homed` are inferred; judge by `valid` +
+  `plc_status`, not by `powered` alone.
+
+Bring-up order:
+
+0. `rbnx caps` must list `hdu_cass_plc [ACTIVE]`; `config/workcell.yaml` must
+   exist with `tcp` / `workspace` narrowed for the site.
+1. Confirm the control cabinet is reachable and call `get_state` read-only,
+   checking `plc_status`: `plc_status=4` means "not enabled" with a healthy
+   link. Do not send any motion command before the read-only check passes.
+2. Follow the order the PLC requires: `power_on` (MCP) → `home` → `move`.
+
+INIT does not connect — it only parses `workcell.yaml` and creates the
+connection pool. Booting while the cabinet is still off costs only one failed
+request (plus cooldown), not an INIT failure. There is no `motion_enabled`
+switch to flip: "read-only first" is a procedure requirement, not enforced by a
+master switch.
+
+`transport_error` — the link-side codes:
+
+| Code | Meaning | Where to look |
+| --- | --- | --- |
+| 0 | None | — |
+| 1 | Connect failed / channel dead | Arm powered off, IP/port, allowlist, PLC needs a power cycle |
+| 2 | Send failed | Connection closed by peer |
+| 3 | ACK timeout | Motion longer than estimated, or PLC stuck |
+| 4 | Malformed response | Firmware / protocol version mismatch |
+| 5 | Queue timeout (busy) | Too many concurrent commands to the same arm |
+| 6 | Target not in allowlist | `workcell.yaml` → `tcp.allowed_hosts` |
+| 7 | Invalid parameter (no frame sent) | Length, coordinate system, NaN, zero target |
+| 11 | Primitive not initialized | `on_init` failed |
+| 12 | Outside workspace (no frame sent) | `workcell.yaml` → `workspace`; see `limit_detail` |
+
+8 / 9 / 10 are retired (used by the former gRPC upstream provider); values are
+not reused so old logs are not misread.
+
+`plc_status` — the PLC's own answer:
+
+| Code | Meaning | Trigger |
+| --- | --- | --- |
+| 0 | OK | Command completed |
+| 1 | Invalid parameter | `LEN<2`, `TYPE/SYSTEM > 1`, `TYPE` does not match firmware `CoordType` |
+| 2 | Motion error | `plc_err` is the motion block's `ErrorID` |
+| 3 | Unknown command | `CASE` falls through to `ELSE` |
+| 4 | Not enabled / not ready | `NOT powerDone` or `NOT RAP_Valid`; `READ_POS` also returns 4 |
+| 5 | PLC internal timeout | 20 s waiting for power-on, 120 s waiting for motion |
+
+When `transport_ok=false`, `plc_status` is always `-1` (the PLC never spoke).
+So `plc_status=2` means "link fine, device refused"; `plc_status=4` usually just
+means "not powered on yet". In the field, `plc_status=2` has been observed with
+`plc_err` 38 (over limit), 10 (unreachable), and 151 (ignored by firmware); other
+values are only accumulated through use.
+
+### Emergency stop, disconnects, and recovery
+
+- AA55 has no STOP command and no software abort. `power_off` is servo disable,
+  not an emergency stop: a disabled vertical axis will drop. A real emergency
+  stop must be an independent hard circuit.
+- Single session — the PLC serves one connection at a time. Requests to the same
+  `host:port` queue and serialize inside the process; callers that fail to get
+  the lock (beyond `queue_timeout_s`) return `transport_error=5`.
+- No automatic reconnect after channel failure — if a frame was already sent and
+  the channel then fails (`transport_error` 1–4), that target is marked
+  *poisoned*; subsequent requests fail fast with `transport_error=1`. Recovery
+  is to power-cycle the PLC and restart the service. A mere *connect* failure
+  only starts a `connect_backoff_s` (5 s) cooldown. If a freshly established
+  connection does not answer PING, it is retried once after `reconnect_grace_s`
+  (8 s).
+- Shutdown is a handshake — `0x0A` → ACK → wait for the PLC's FIN. A bare socket
+  close (`kill -9`, pulled cable, client crash) leaves the PLC stuck on the old
+  session: TCP connects, but frames are never answered, and only a power cycle
+  fixes it. Close the stack normally (`Ctrl-C` / `rbnx shutdown`); wait about
+  8 s after a normal close before reconnecting, because the PLC needs that time
+  to return to the `Accept` state.
+- Shutdown also disables the servos (primitive config `shutdown_power_off: true`,
+  on by default). For every target this process actually holds a link to, it
+  sends one `POWER_OFF` before closing the session, so stopping the stack does
+  not leave an enabled arm behind. It sends no frames to targets never
+  connected to, nor to poisoned channels — those would just hang on the
+  handshake timeout. This is not an emergency stop and does not abort motion in
+  flight; a disabled vertical axis can sag just as with a manual `power_off`.
+  Each target waits up to `power_timeout_s` (25 s); failures are only logged and
+  the shutdown proceeds. Set `false` only if the site requires "stopping the
+  stack does not change the enable state".
+- Idle timeout stays 0 — every disconnect needs a handshake, and the PLC is
+  single-session, so the connection stays up for the life of the process.
+- After an emergency-stop reset — clear the fault on the cabinet / teach pendant
+  first, boot, and call `get_state` read-only: `plc_status=4` means "not enabled"
+  with a healthy link. Then follow the order the PLC requires: `power_on` (MCP)
+  → `home` → `move`. Do not send motion commands before the read-only check
+  passes.
+- If the link is lost mid-session, the primitive marks the target poisoned
+  (`transport_error=1`) and refuses further calls: `rbnx shutdown`, power-cycle
+  the control cabinet, then `rbnx boot`.
+
+## Robot description
+
+`urdf/ltg1000_b_6.urdf` is a placeholder model, not a measured model: its
+link/joint chain, DH parameters, masses, and limits were reconstructed from
+PLC-side constants and a few probing points, not from vendor CAD or
+calibration. It is for Soma (`urdf.path` in `soma.yaml`); it only needs to be
+readable and to display a plausible six-axis chain in RViz.
+
+The runtime motion path never reads it: `get_state` / `move` go through
+ACS/MCS, and FK and IK are inside the PLC. Until a real URDF arrives, do not use
+this file for collision checks, TF queries, or grasp planning. When replacing
+it, re-check `components[].urdf_link` / `urdf_joint` in `soma.yaml` — Soma does
+no cross-validation, and a stale name only shows up later as a missing TF frame.
+
+`soma.yaml` and the URDF are served by Soma and describe the body and its
+kinematic chain; they also declare the complete capability boundary used by
+Pilot and other consumers. The robot cannot move its base, navigate, sense the
+environment, or avoid obstacles; cannot grasp (no gripper); cannot abort a
+motion already sent; cannot set speed; and cannot report a true enable / homed
+state.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

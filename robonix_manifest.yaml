@@ -4,9 +4,7 @@ name: robot-ltg1000-b6
 catalog:
   name: robonix.robot.lbbbd.ltg1000_b6
   version: 0.1.0
-  description: >-
-    六轴工业机械臂（LTG1000-B-6）部署：控制柜（HDU / CASS）经原语 hdu_cass_plc
-    提供位姿/状态读取、上电、下电、MCS/ACS 运动与回零。
+  description: Robonix deployment for LTG1000-B-6.
   license: Apache-2.0
   tags:
     - robot
